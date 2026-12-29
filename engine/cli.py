@@ -37,6 +37,16 @@ def start(browser: bool = True):
     """Start the local server and dashboard."""
     from .api import create_app
 
+    if browser:
+        try:
+            with httpx.Client(trust_env=False, timeout=1) as client:
+                info = client.get(URL + "/openapi.json").json().get("info", {})
+                if info.get("title") == "Local Inference Engine":
+                    webbrowser.open(URL)
+                    return
+        except (httpx.HTTPError, ValueError, AttributeError):
+            pass
+
     server = uvicorn.Server(
         uvicorn.Config(None, host=HOST, port=PORT, access_log=False, proxy_headers=False)
     )
@@ -65,7 +75,10 @@ def doctor():
             console.print(str(binary(hw, cfg, audio)))
         except ValueError as e:
             console.print(str(e))
-    console.print("Fermion:", os.getenv("INFERENCE_FERMION") or shutil.which("fermion") or "optional")
+    from .fermion import executable
+
+    console.print("Fermion:", executable() or "optional")
+    console.print("ZONOS3:", "registered" if (ROOT / "zonos" / "server.json").exists() else "external")
 
 
 @app.command()
@@ -234,6 +247,12 @@ def unload(all: bool = True):
 @app.command()
 def ps():
     console.print(call("/admin/status"))
+
+
+@app.command()
+def remove(model: str):
+    """Delete managed weights or unregister a local import."""
+    console.print(call("/admin/models/remove", {"model": model}))
 
 
 @app.command()

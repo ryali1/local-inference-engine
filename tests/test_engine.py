@@ -43,7 +43,7 @@ def client(tmp_path, monkeypatch):
         )
 
     monkeypatch.setattr(w, "request", send)
-    with TestClient(app) as c:
+    with TestClient(app, base_url="http://127.0.0.1:1234") as c:
         yield c
 
 
@@ -167,6 +167,17 @@ def test_audio_bad_input(client):
     assert (
         client.post("/v1/audio/transcriptions", files={"file": ("bad.wav", b"bad")}).status_code == 400
     )
-    with client.websocket_connect("/v1/realtime") as ws:
+    with client.websocket_connect("ws://127.0.0.1:1234/v1/realtime") as ws:
         ws.send_text("cancel")
         assert ws.receive_json() == {"type": "cancelled"}
+
+
+def test_speech_payload(client, monkeypatch):
+    async def synth(_, payload):
+        assert payload == {"model": "zonos3", "input": "Hello", "response_format": "wav"}
+        yield b"RIFF"
+        yield b"audio"
+
+    monkeypatch.setattr(client.app.state.worker.voice, "stream", synth)
+    res = client.post("/v1/audio/speech", json={"input": "Hello"})
+    assert res.content == b"RIFFaudio" and res.headers["content-type"] == "audio/wav"

@@ -1,5 +1,6 @@
 import React, { useCallback, useState, useEffect, useRef } from "react";
 import { createRoot } from "react-dom/client";
+import { Voice } from "./Voice";
 import {
   Activity,
   Box,
@@ -401,7 +402,12 @@ function App() {
             warn={warn}
           />
         </div>
-        {page === 3 && <Audio warn={warn} />}
+        {page === 3 && (
+          <>
+            <Voice warn={warn} />
+            <Audio warn={warn} />
+          </>
+        )}
         {page === 4 && <Docs />}
         {page === 5 && <Settings initial={s.settings} action={action} />}
       </main>
@@ -602,7 +608,7 @@ function Audio({ warn }: { warn: (s: string) => void }) {
         onChange={(e) => e.target.files?.[0] && run(e.target.files[0])}
       />
       <h3>Speak with ZONOS3</h3>
-      <p>Requires the optional local ZONOS3 server on port 1919.</p>
+      <p>Requires a registered ZONOS3 build or a local server on port 1919.</p>
       <textarea
         value={text}
         placeholder="Enter text or transcribe a recording"

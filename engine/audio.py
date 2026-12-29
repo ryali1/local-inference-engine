@@ -74,7 +74,7 @@ async def transcribe(worker, data, model="whisper"):
 
 
 async def synth(worker, body):
-    payload = body.model_dump(exclude={"model"})
+    payload = {**body.model_dump(), "model": "zonos3"}
     if not body.voice:
         payload.pop("voice")
     async for chunk in worker.voice.stream(worker.client, payload):
@@ -93,7 +93,7 @@ def attach(api, worker, origins):
         stream = synth(worker, body)
         try:
             first = await anext(stream)
-        except (httpx.HTTPError, StopAsyncIteration):
+        except (OSError, ValueError, httpx.HTTPError, StopAsyncIteration):
             raise HTTPException(503, "Check the local ZONOS3 server and voice selection")
 
         async def chunks():

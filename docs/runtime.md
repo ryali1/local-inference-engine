@@ -31,6 +31,8 @@ git -C zonos checkout 9d9dfaae33f8b8303f22966e7b047fb976f261b2
 git -C zonos -c core.autocrlf=false submodule update --init servers/ggml/ggml third_party/zyphra-textnorm
 cmake -S zonos/servers/ggml -B zonos/build
 cmake --build zonos/build --config Release --target zonos3-server
+# Windows PowerShell with shared ggml libraries
+Copy-Item zonos/build/bin/Release/*.dll zonos/build/Release/
 uv run inference voice zonos/build/Release/zonos3-server.exe zonos/assets/default_voices
 ```
 
@@ -46,6 +48,6 @@ Example single runs with 96 generated tokens on a Windows RTX 3060 12 GB and Ryz
 | --- | ---: | ---: | ---: |
 | Qwen3 4B Q4_K_M | 3.70 s | 1.22 s | 78.8 |
 | Neutrino-2 | 14.53 s | 1.67 s | 57.4 |
-| Inkling 2 Mini Q4_K_M | 14.91 s | 4.73 s | 20.3 |
+| Inkling 2 Mini Q4_K_M | 19.91 s | 5.50 s | 17.5 |
 
-The initial Inkling hybrid test used almost all available VRAM. The current automatic hybrid setting requests an additional 1.5 GiB margin. Re-run the benchmark to measure your configuration.
+The initial Inkling hybrid test used almost all available VRAM. The figures above use the additional 1.5 GiB hybrid margin, leaving 1,730 MiB free during the test. Re-run the benchmark to measure your configuration.

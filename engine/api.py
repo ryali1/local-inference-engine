@@ -133,7 +133,7 @@ def create_app(server=None):
 
     api = FastAPI(title="Local Inference Engine", lifespan=lifespan, docs_url=None, redoc_url=None)
     api.state.worker = worker
-    api.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost", "testserver"])
+    api.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost"])
 
     @api.middleware("http")
     async def local(req: Request, call_next):
@@ -278,7 +278,7 @@ def create_app(server=None):
                 downloads.pop(key, None)
         except (ValueError, OSError, httpx.HTTPError, EOFError) as exc:
             downloads[key] = {
-                "error": str(exc).splitlines()[0][:160]
+                "error": str(exc)[:160]
                 if isinstance(exc, ValueError)
                 else f"{type(exc).__name__}. Retry to resume."
             }
