@@ -12,6 +12,11 @@ export type Model = {
 };
 export type Config = {
   profile: string;
+  cpu_percent: number;
+  gpu_slots: number;
+  resident_models: number;
+  competing_gpu_percent: number;
+  background_delay_ms: number;
   context: number;
   threads: number;
   gpu_layers: number;
@@ -44,6 +49,19 @@ export type State = {
   loading?: string;
   busy: boolean;
   paused: boolean;
+  background_paused: boolean;
+  gpu_released: boolean;
+  reasons: string[];
+  workers: {
+    model: string;
+    placement: string;
+    active: number;
+    slots: number;
+    state: string;
+    cpu: number;
+    rss_gib: number;
+    threads: number;
+  }[];
   queued: number;
   stats: {
     tokens_per_second?: number;

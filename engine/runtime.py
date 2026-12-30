@@ -82,7 +82,7 @@ def binary(hw, cfg, speech=False, install=False, progress=lambda *a: None):
     tag = WHISPER if speech else LLAMA
     project = "whisper.cpp" if speech else "llama.cpp"
     backend = hw["backend"]
-    if cfg.gpu_layers == 0 and backend == "cuda":
+    if cfg.cpu_only and backend == "cuda":
         backend = "cpu"
     target = platform.system() + "-" + ("whisper" if speech else backend)
     folder = ROOT / "runtimes" / tag / target

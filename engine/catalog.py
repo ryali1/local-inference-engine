@@ -169,7 +169,11 @@ class Registry:
                 "license": s[6],
                 "kind": s[7],
                 "installed": p.is_file() and p.stat().st_size == s[4],
-                "fit": "CPU" if s[7] != "chat" else placement(s[4] / GIB, hw, cfg),
+                "fit": "GPU required"
+                if k == "neutrino" and (cfg.cpu_only or hw["backend"] == "cpu")
+                else "CPU"
+                if s[7] != "chat"
+                else placement(s[4] / GIB, hw, cfg),
                 "downloadable": bool(s[1]),
             }
             for k, (s, p) in self.all().items()

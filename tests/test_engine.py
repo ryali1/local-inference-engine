@@ -9,14 +9,16 @@ from fastapi.testclient import TestClient
 from engine import catalog, config, runtime, worker
 from engine.api import create_app
 from engine.config import Settings, placement
-from engine.worker import Scheduler
+from engine.pool import Pool
 
 
 @pytest.fixture(autouse=True)
 def isolated(tmp_path, monkeypatch):
     for module in [config, catalog, runtime, worker]:
         monkeypatch.setattr(module, "ROOT", tmp_path)
-    monkeypatch.setattr("engine.api.hardware", lambda: {"gpu": None, "available": 32, "backend": "cpu"})
+    monkeypatch.setattr(
+        "engine.pool.hardware", lambda: {"gpu": None, "available": 32, "backend": "cpu"}
+    )
 
 
 @pytest.fixture
@@ -28,12 +30,19 @@ def client(tmp_path, monkeypatch):
     w.registry.register("custom", str(file))
     w.cfg.aliases["fast"] = "custom"
 
-    async def load(key):
-        w.loaded = key
+    async def load(self, hw):
+        self.loaded = self.key
+        self.loading = None
 
-    monkeypatch.setattr(w, "load", load)
+    monkeypatch.setattr(worker.Worker, "load", load)
+    monkeypatch.setattr(worker.Worker, "alive", lambda self: bool(self.loaded))
 
-    async def send(body, endpoint):
+    async def stop(self):
+        self.loaded = None
+
+    monkeypatch.setattr(worker.Worker, "stop", stop)
+
+    async def send(self, body, endpoint):
         if body.get("stream"):
             return httpx.Response(200, content=b"data: [DONE]\\n\\n".replace(b"\\n", b"\n"))
         if endpoint.endswith("embeddings"):
@@ -42,7 +51,7 @@ def client(tmp_path, monkeypatch):
             200, json={"choices": [{"message": {"content": '{"name":"ok"}'}, "finish_reason": "stop"}]}
         )
 
-    monkeypatch.setattr(w, "request", send)
+    monkeypatch.setattr(worker.Worker, "request", send)
     with TestClient(app, base_url="http://127.0.0.1:1234") as c:
         yield c
 
@@ -140,14 +149,15 @@ def test_planning():
 
 
 async def test_queue():
-    q = Scheduler()
+    q = Pool(Settings(), None)
+    await q.sample()
     order = []
 
     async def record(p):
-        async with q.slot(p):
+        async with q.session("@voice", p):
             order.append(p)
 
-    async with q.slot():
+    async with q.session("@voice"):
         bg = asyncio.create_task(record("background"))
         fg = asyncio.create_task(record("interactive"))
         cancel = asyncio.create_task(record("normal"))
@@ -156,11 +166,14 @@ async def test_queue():
         await asyncio.gather(cancel, return_exceptions=True)
     await asyncio.gather(bg, fg)
     assert order == ["interactive", "background"]
-    assert not q.waiting and not q.busy
+    assert not q.waiting and not q.running
     q.paused = True
     with pytest.raises(HTTPException):
         await record("normal")
-    assert not q.busy
+    assert not q.running
+    await q.client.aclose()
+    q.counters.close()
+    q.budget.close()
 
 
 def test_audio_bad_input(client):
@@ -181,3 +194,24 @@ def test_speech_payload(client, monkeypatch):
     monkeypatch.setattr(client.app.state.worker.voice, "stream", synth)
     res = client.post("/v1/audio/speech", json={"input": "Hello"})
     assert res.content == b"RIFFaudio" and res.headers["content-type"] == "audio/wav"
+
+
+def test_controls(client):
+    assert client.post("/admin/profile", headers=admin, json={"profile": "gaming"}).is_success
+    assert client.app.state.worker.cfg.aliases["fast"] == "custom"
+    assert client.post(chat, json={**payload, "priority": "background"}).status_code == 503
+    assert client.post(chat, json=payload).is_success
+    assert client.get("/admin/workers").json()[0]["placement"] == "CPU"
+    assert client.post("/admin/profile", headers=admin, json={"profile": "balanced"}).is_success
+    assert client.post("/admin/pause?background=true", headers=admin).is_success
+    result = client.post(chat, json={**payload, "client_id": "local", "priority": "interactive"})
+    assert result.is_success and result.headers["x-request-id"]
+    assert client.get("/admin/queue").json() == []
+    assert client.post(chat, json={**payload, "priority": "background"}).status_code == 503
+    assert client.post("/admin/release", headers=admin).is_success
+    assert client.get("/admin/resources").json()["gpu_released"]
+    assert client.post("/admin/resume", headers=admin).is_success
+    assert not client.get("/admin/resources").json()["background_paused"]
+    assert client.post(chat, json={**payload, "queue_timeout": -1}).status_code == 422
+    assert client.post(chat, json={**payload, "max_tokens": 9000}).status_code == 422
+    assert client.post("/admin/requests/missing/cancel", headers=admin).status_code == 404

@@ -3,6 +3,7 @@ import { createRoot } from "react-dom/client";
 import { Voice } from "./Voice";
 import {
   Activity,
+  Gauge,
   Box,
   Play,
   ArrowUpRight,
@@ -33,9 +34,18 @@ import {
   type Config,
 } from "./client";
 import "./style.css";
+import { Resources } from "./Resources";
 
-const pages = ["Overview", "Models", "Playground", "Audio", "API", "Settings"];
-const icons = [Activity, Layers, Terminal, AudioLines, Box, Settings2];
+const pages = [
+  "Overview",
+  "Models",
+  "Playground",
+  "Audio",
+  "API",
+  "Settings",
+  "Resources",
+];
+const icons = [Activity, Layers, Terminal, AudioLines, Box, Settings2, Gauge];
 const id = () =>
   Math.max(
     0,
@@ -100,7 +110,12 @@ function App() {
   const ready = s.models.find((m) => m.id === s.active);
   const card = (m: Model) => {
     const d = s.downloads[m.id];
-    const busy = s.loading === m.id;
+    const busy = s.workers.some(
+      (w) => w.model === m.id && w.state === "loading",
+    );
+    const loaded = s.workers.some(
+      (w) => w.model === m.id && w.state === "ready",
+    );
     return (
       <div className="model" key={m.id}>
         <span className={"tile " + m.id}>
@@ -132,7 +147,7 @@ function App() {
           )}
           {d?.error && <small className="error">{d.error}</small>}
         </div>
-        {s.active === m.id && <span className="live">Loaded</span>}
+        {loaded && <span className="live">Loaded</span>}
         {busy ? (
           <span>Loading…</span>
         ) : d && !d.error ? (
@@ -149,7 +164,7 @@ function App() {
                 Chat <ChevronRight />
               </button>
             )}
-            {m.kind !== "transcription" && s.active !== m.id && (
+            {m.kind !== "transcription" && !loaded && (
               <button onClick={() => action("models/load", { model: m.id })}>
                 Load
               </button>
@@ -216,7 +231,7 @@ function App() {
         <div className="foot">
           <span className="tag">{h.backend.toUpperCase()}</span>
           <p>{g?.name || h.system}</p>
-          <small>Engine v0.1.0</small>
+          <small>Engine v0.2.0</small>
         </div>
       </aside>
       <main>
@@ -241,6 +256,19 @@ function App() {
             </button>
           </div>
         </header>
+        {page !== 6 && (
+          <a className="modeLink" href="#resources">
+            <Gauge size={16} />
+            {s.settings.profile} ·{" "}
+            {s.gpu_released
+              ? "GPU released"
+              : s.background_paused
+                ? "Background paused"
+                : s.workers.length + " workers"}
+            {s.reasons.length > 0 ? " · " + s.reasons.join(", ") : ""}
+            <ChevronRight size={15} />
+          </a>
+        )}
         {error && (
           <div className="error row">
             <AlertCircle />
@@ -409,6 +437,7 @@ function App() {
           </>
         )}
         {page === 4 && <Docs />}
+        {page === 6 && <Resources s={s} action={action} />}
         {page === 5 && <Settings initial={s.settings} action={action} />}
       </main>
     </div>
@@ -452,6 +481,7 @@ function Chat({
         {
           model: current,
           priority: "interactive",
+          client_id: "playground",
           messages: system
             ? [{ role: "system", content: system }, ...messages]
             : messages,
@@ -664,6 +694,9 @@ function Docs() {
           "POST  /v1/audio/speech",
           "WS    /v1/realtime",
           "GET   /admin/status",
+          "GET   /admin/resources",
+          "GET   /admin/workers",
+          "GET   /admin/queue",
         ].join("\n")}
       </pre>
     </>
@@ -687,24 +720,18 @@ function Settings({
     <section>
       <h3>Runtime</h3>
       <p>
-        Saving unloads the active model. Use −1 for automatic GPU placement or 0
-        for CPU only.
+        Change profiles in <a href="#resources">Resources</a>. Saving unloads
+        idle workers. Use −1 for automatic GPU placement or 0 for CPU only.
       </p>
       <div className="fields">
-        <label>
-          Profile
-          <select
-            value={s.profile}
-            onChange={(e) => change({ profile: e.target.value })}
-          >
-            {["balanced", "performance", "low"].map((p) => (
-              <option key={p}>{p}</option>
-            ))}
-          </select>
-        </label>
         {(
           [
             "context",
+            "cpu_percent",
+            "gpu_slots",
+            "resident_models",
+            "competing_gpu_percent",
+            "background_delay_ms",
             "threads",
             "gpu_layers",
             "reserve_vram",
@@ -718,7 +745,13 @@ function Settings({
             {key.startsWith("reserve") ? " (GiB)" : ""}
             <input
               type="number"
-              step={key.startsWith("reserve") ? 0.5 : 1}
+              step={
+                key === "cpu_percent"
+                  ? 0.25
+                  : key.startsWith("reserve")
+                    ? 0.1
+                    : 1
+              }
               value={s[key]}
               onChange={(e) => change({ [key]: +e.target.value })}
             />

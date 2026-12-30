@@ -1,7 +1,7 @@
+import asyncio
 import json
 import os
 import shutil
-import subprocess
 import threading
 import time
 import webbrowser
@@ -165,7 +165,28 @@ def quantize(source: Path, output: Path, kind: str = "Q4_K_M"):
     tmp = output.with_suffix(".partial.gguf")
     if tmp.exists() or tmp == output:
         raise typer.BadParameter("Choose a new output name")
-    subprocess.run([str(exe), str(source.resolve()), str(tmp.resolve()), kind], check=True)
+    from .governor import CpuBudget
+
+    if cfg.profile == "gaming":
+        raise typer.BadParameter("Leave gaming mode before quantizing")
+
+    async def convert():
+        budget = CpuBudget(cfg.cpu_percent)
+        try:
+            proc = await budget.spawn(
+                str(exe), str(source.resolve()), str(tmp.resolve()), kind, str(cfg.threads)
+            )
+            try:
+                if await proc.wait():
+                    raise typer.BadParameter("Quantization failed")
+            finally:
+                if proc.returncode is None:
+                    proc.kill()
+                    await proc.wait()
+        finally:
+            budget.close()
+
+    asyncio.run(convert())
     tmp.rename(output)
 
 
@@ -203,39 +224,122 @@ def chat(model: str = "fast"):
 
 
 @app.command()
-def benchmark(model: str = "fast", runs: int = typer.Option(2, min=1, max=20)):
-    """Measure a cold prompt and subsequent warm requests."""
-    call("/admin/models/unload", {})
-    for i in range(runs):
-        start = time.monotonic()
-        data = call(
-            "/v1/chat/completions",
-            {
-                "model": model,
-                "temperature": 0,
-                "max_tokens": 96,
-                "messages": [
-                    {
-                        "role": "user",
-                        "content": f"List ten facts about planet number {i % 8 + 1} in our solar system.",
-                    }
-                ],
-            },
-        )
-        elapsed = time.monotonic() - start
-        count = data.get("usage", {}).get("completion_tokens", 0)
-        print(
-            json.dumps(
-                {
-                    "model": data["model"],
-                    "cold": i == 0,
-                    "seconds": round(elapsed, 3),
-                    "tokens": count,
-                    "end_to_end_tps": round(count / elapsed, 2),
-                    "stats": call("/admin/status")["stats"],
-                }
-            )
-        )
+def benchmark(
+    model: str = "fast", runs: int = typer.Option(2, min=1, max=20), concurrency: str = "1,2,4,8"
+):
+    """Measure warm throughput at each allowed concurrency without overriding limits."""
+    try:
+        levels = list(dict.fromkeys(int(n) for n in concurrency.split(",")))
+    except ValueError:
+        levels = []
+    if not levels or not all(1 <= n <= 8 for n in levels):
+        raise typer.BadParameter("Use comma-separated levels from 1 to 8")
+    cold = call("/admin/models/load", {"model": model})
+    print(json.dumps(cold))
+
+    async def measure():
+        async with httpx.AsyncClient(base_url=URL, trust_env=False, timeout=330) as client:
+
+            async def run(i):
+                start = time.monotonic()
+                first = None
+                count = 0
+                async with client.stream(
+                    "POST",
+                    "/v1/chat/completions",
+                    json={
+                        "model": model,
+                        "priority": "maintenance",
+                        "client_id": "benchmark",
+                        "temperature": 0,
+                        "max_tokens": 128,
+                        "stream": True,
+                        "messages": [
+                            {
+                                "role": "user",
+                                "content": f"Test number {i}. List 100 animal species and their habitat, one per line.",
+                            }
+                        ],
+                    },
+                ) as res:
+                    if res.is_error:
+                        raise typer.BadParameter((await res.aread()).decode())
+                    async for line in res.aiter_lines():
+                        if not line.startswith("data: "):
+                            continue
+                        if line.endswith("[DONE]"):
+                            break
+                        msg = json.loads(line[6:])
+                        if msg.get("error"):
+                            raise typer.BadParameter("Benchmark interrupted")
+                        for choice in msg.get("choices", []):
+                            if choice.get("delta", {}).get("content"):
+                                first = first or time.monotonic()
+                        count = msg.get("timings", {}).get("predicted_n", count)
+                        if msg.get("usage"):
+                            count = msg["usage"].get("completion_tokens", count)
+                return count, round((first - start) * 1000) if first else None
+
+            for n in levels:
+                if n > cold["slots"]:
+                    print(json.dumps({"concurrency": n, "skipped": "above admitted slots"}))
+                    continue
+                for r in range(runs):
+                    start = time.monotonic()
+                    rows = await asyncio.gather(*(run(i + 1 + r * n) for i in range(n)))
+                    elapsed = time.monotonic() - start
+                    total = sum(x[0] for x in rows)
+                    print(
+                        json.dumps(
+                            {
+                                "concurrency": n,
+                                "seconds": round(elapsed, 3),
+                                "tokens": total,
+                                "aggregate_tps": round(total / elapsed, 2) if total else None,
+                                "first_token_ms": [x[1] for x in rows],
+                            }
+                        )
+                    )
+
+    asyncio.run(measure())
+
+
+@app.command()
+def profile(name: str):
+    """Apply balanced, eco, performance or gaming. Gaming interrupts active requests."""
+    console.print(call("/admin/profile", {"profile": name}))
+
+
+@app.command()
+def resources():
+    data = call("/admin/resources")
+    data.pop("history")
+    console.print(data)
+
+
+@app.command()
+def workers():
+    console.print(call("/admin/workers"))
+
+
+@app.command()
+def queue():
+    console.print(call("/admin/queue"))
+
+
+@app.command()
+def cancel(request_id: str):
+    if not request_id.isalnum():
+        raise typer.BadParameter("Invalid request ID")
+    console.print(call("/admin/requests/" + request_id + "/cancel", {}))
+
+
+@app.command()
+def release(gpu: bool = typer.Option(False, "--gpu")):
+    """Interrupt GPU requests and prevent GPU loads until resume."""
+    if not gpu:
+        raise typer.BadParameter("Specify --gpu to interrupt active GPU work")
+    console.print(call("/admin/release", {}))
 
 
 @app.command()
@@ -256,8 +360,8 @@ def remove(model: str):
 
 
 @app.command()
-def pause():
-    console.print(call("/admin/pause", {}))
+def pause(background: bool = False):
+    console.print(call("/admin/pause" + ("?background=true" if background else ""), {}))
 
 
 @app.command()

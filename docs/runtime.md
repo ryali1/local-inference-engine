@@ -4,9 +4,48 @@
 
 Files live in `~/.local-inference` by default. Override the root with `INFERENCE_HOME` and the HTTP port with `INFERENCE_PORT` before starting the CLI and server. Settings saves config.toml. The model registry uses SQLite. Installations resume incomplete transfers when the host supports byte ranges. Use one installer at a time.
 
-Balanced mode targets 1.5 GiB free VRAM, 12 GiB free system memory, a 10 GiB disk reserve, 8,192 tokens, and a five-minute idle timeout. These are estimates for placement. Other processes and native runtimes can change memory consumption. Adjust reserves on smaller systems. Low mode adds GPU headroom and unloads after 30 seconds. Performance mode keeps the active model warm. Pause rejects queued jobs and frees the model after active work finishes.
+## Resource controls
 
-Only one text or embedding model occupies the worker slot. Switching incurs another cold load. Use `inference run MODEL` to warm a model. For CPU only, set GPU layers to zero and run `inference setup` to install the CPU runtime. Set `INFERENCE_LLAMA` or `INFERENCE_WHISPER` to a compatible native executable to override the release installer. Apple Silicon users should install whisper.cpp separately and place whisper-cli on PATH.
+Profiles apply immediately and persist in config.toml. They keep model aliases, context, GPU layer settings and the disk reserve. Switching to Gaming stops active work. Other profile changes and settings edits require an idle queue. Use Settings for custom limits after selecting a profile.
+
+| Profile | CPU target | Thread budget | GPU slots | GPU models | VRAM target | RAM target | Idle unload |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| Balanced | 25% | 8 | 2 | 2 | 2.5 GiB | 20 GiB | 180 s |
+| Eco | 12.5% | 4 | 1 | 1 | 4 GiB | 24 GiB | 30 s |
+| Performance | 50% | 16 | 4 | 2 | 1.5 GiB | 12 GiB | Keep warm |
+| Gaming | 6.25% | 2 | 0 | 0 | CPU only | 28 GiB | Keep CPU warm |
+
+Preset threads are limited to physical cores. Preset RAM targets are capped at 40% of installed RAM. The legacy low profile maps to Eco. Default context is 8,192 tokens per slot. Default disk reserve is 10 GiB.
+
+A model and all its aliases share a runtime. llama.cpp uses continuous batching with a separate KV cache per slot. The scheduler estimates memory for weights, context and compute buffers before launch, reduces slots to fit, then checks measured memory after loading. Large GGUFs can use a single hybrid slot. Forcing GPU layers limits automatic placement. The scheduler can unload idle models to make room. Active requests hold slots through the last streaming chunk. Memory targets are best effort. Another application may allocate memory faster than the monitor can react.
+
+Managed Windows workers run below normal priority and share one CPU rate limit through a Job Object. If Windows denies the assignment, Resources reports an affinity fallback. Other platforms use thread limits and lower scheduling priority. The control applies to managed inference processes. An existing external voice service and the HTTP server are outside the limit. Standalone CLI quantization has a separate CPU budget. Avoid running it alongside inference. GPU utilization has no fixed ceiling. A busy GPU can still affect frame pacing, so switch to Gaming before latency-sensitive work.
+
+The monitor samples roughly once a second. Windows GPU engine counters exclude managed worker processes. If attribution is unavailable, the engine checks total GPU load while its GPU jobs are idle. Apple Silicon uses the system memory budget. NVIDIA temperature and dedicated VRAM rules need nvidia-smi.
+
+* After five seconds of competing GPU load at or above 40% or system CPU at or above 75%, the engine defers background work. CPU pressure lowers GPU admission to one request. GPU contention holds new GPU requests and unloads idle GPU workers.
+* Falling below a memory target or reaching 80 °C also pauses background work. Active chat can finish. At 85 °C or below 1 GiB free GPU memory, the engine interrupts GPU jobs. Below 2 GiB available system memory it interrupts all jobs.
+* Automatic pauses lift after 15 seconds of headroom. CPU recovery requires below 65%, GPU contention below three quarters of its threshold, temperature below 75 °C and free memory margins of 1 GiB RAM and 0.25 GiB VRAM. Manual pauses last until Resume or restart. Gaming persists until the profile changes.
+
+### Queue and API
+
+Send scheduling options in the JSON body of chat or embedding requests. These fields stay in the local service. A background client might use
+
+```json
+{"priority":"background","client_id":"batch","queue_timeout":20,"retryable":true}
+```
+
+Priority runs from realtime through interactive, normal, background and maintenance. The default is normal. Waiting work gains one priority level every 15 seconds. Clients take turns within a tier. Up to 32 requests can wait, with a default wait of 180 seconds. A foreground request blocked for two seconds can displace retryable background work. Streaming requests never opt in to that displacement. Manual and safety pauses can still interrupt streams. A deferred request returns HTTP 503 and a full queue returns 429. Clients should retry later if needed. The engine never replays interrupted output. Success headers include X-Request-ID and X-Queue-Ms.
+
+Read /admin/resources, /admin/workers or /admin/queue to inspect usage without prompt text. POST /admin/requests/{id}/cancel to stop one request. POST /admin/pause?background=true, /admin/pause, /admin/release or /admin/resume to control admission. POST /admin/profile with a profile field to switch presets. Include X-Inference set to 1 on admin writes. The CLI equivalents include `inference workers`, `inference queue` and `inference cancel ID`.
+
+### Parallel measurements
+
+On a Windows RTX 3060 12 GB and Ryzen 9 5950X in Balanced, a short warm streaming benchmark with up to 128 output tokens measured median aggregate Qwen throughput of 96 tokens/s at one request and 188 tokens/s at two across three runs. A single Neutrino-2 run measured 61 and 103 tokens/s respectively. These figures vary with load, context and sampling. The benchmark skips concurrency above the worker's admitted slots.
+
+### Runtime selection
+
+Use `inference run MODEL` to warm a model. For CPU only, set GPU layers to zero and run `inference setup` to install the CPU runtime. Set `INFERENCE_LLAMA` or `INFERENCE_WHISPER` to a compatible native executable to override the release installer. Apple Silicon users should install whisper.cpp separately and place whisper-cli on PATH.
 
 For vision, place the exact matching projector at `models/<id>.mmproj.gguf` under the engine root and reload the model. Send OpenAI-style text and image_url content parts using inline base64 PNG or JPEG data. Vision is experimental.
 
@@ -42,7 +81,7 @@ The experimental WebSocket at /v1/realtime accepts one complete 16 kHz PCM16 mon
 
 ## Measurements
 
-Example single runs with 96 generated tokens on a Windows RTX 3060 12 GB and Ryzen 9 5950X. Wall-clock rates include request overhead. Warm responses use a second prompt. Actual performance varies with context size and competing GPU use.
+Earlier v0.1 single runs with 96 generated tokens on a Windows RTX 3060 12 GB and Ryzen 9 5950X. Wall-clock rates include request overhead. Warm responses use a second prompt. Actual performance varies with context size and competing GPU use.
 
 | Model | First request | Warm request | Warm tokens/s |
 | --- | ---: | ---: | ---: |

@@ -15,11 +15,11 @@ def executable():
     )
 
 
-def command(cfg, path, p, env, hw, token):
+def command(cfg, path, p, env, hw, token, slots):
     exe = executable()
     if not exe:
         raise ValueError("Install fermion-research[cuda] with uv tool install or set INFERENCE_FERMION")
-    if hw["backend"] == "cpu" or cfg.gpu_layers == 0:
+    if hw["backend"] == "cpu" or cfg.cpu_only:
         raise ValueError("Neutrino-2 needs NVIDIA or Apple Silicon")
     if hw["gpu"] and hw["gpu"]["free"] < cfg.reserve_vram + 5.3:
         raise ValueError("Free more VRAM before loading Neutrino-2")
@@ -40,7 +40,7 @@ def command(cfg, path, p, env, hw, token):
         "--ctx",
         str(cfg.context),
         "--parallel",
-        "1",
+        str(slots),
         "--kv",
         "compact",
     ]

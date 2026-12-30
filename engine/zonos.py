@@ -10,7 +10,7 @@ from pathlib import Path
 import httpx
 
 from .catalog import digest, download
-from .config import HIDDEN, HOST, ROOT, Settings
+from .config import HOST, ROOT, Settings
 from .worker import port
 
 REVISION = "8843977b1f3340c2bd8d7082692809ad5189e33c"
@@ -47,7 +47,8 @@ def install(executable: Path, voices: Path):
 
 
 class Zonos:
-    def __init__(self):
+    def __init__(self, budget):
+        self.budget = budget
         self.proc = None
         self.lock = asyncio.Lock()
         self.last = 0
@@ -67,7 +68,7 @@ class Zonos:
             return self.port
         exe, voices = json.loads(config.read_text("utf8"))
         self.port = port()
-        self.proc = await asyncio.create_subprocess_exec(
+        self.proc = await self.budget.spawn(
             exe,
             str(config.parent / FILES[0][0]),
             "--host",
@@ -76,12 +77,15 @@ class Zonos:
             str(self.port),
             "--tts-default-voices-dir",
             voices,
+            "--cpu",
+            "--zac-cpu",
+            "--zac-threads",
+            "2",
             "--batch",
             "1",
             cwd=config.parent,
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.DEVNULL,
-            creationflags=HIDDEN,
         )
         try:
             for _ in range(200):

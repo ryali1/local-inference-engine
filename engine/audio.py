@@ -13,7 +13,6 @@ from fastapi import Form, HTTPException, UploadFile, WebSocket, WebSocketDisconn
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
-from .config import HIDDEN, hardware
 from .runtime import binary
 
 
@@ -39,19 +38,20 @@ async def transcribe(worker, data, model="whisper"):
     _key, s, p = worker.registry.resolve(model, worker.cfg)
     if s[7] != "transcription":
         raise ValueError("Expected a transcription model")
-    exe = binary(await asyncio.to_thread(hardware), worker.cfg, True)
-    async with worker.queue.slot("interactive"):
+    exe = binary(worker.hw, worker.cfg, True)
+    async with worker.session("@whisper", "realtime") as (ticket, _):
         with tempfile.TemporaryDirectory() as folder:
             audio = Path(folder) / "speech.wav"
             audio.write_bytes(data)
-            proc = await asyncio.create_subprocess_exec(
+            proc = await worker.budget.spawn(
                 str(exe),
                 "-m",
                 str(p),
                 "-f",
                 str(audio),
                 "-t",
-                str(worker.cfg.threads),
+                str(ticket.threads),
+                "-ng",
                 "-l",
                 "auto",
                 "-otxt",
@@ -60,13 +60,14 @@ async def transcribe(worker, data, model="whisper"):
                 "-nt",
                 stdout=asyncio.subprocess.DEVNULL,
                 stderr=asyncio.subprocess.DEVNULL,
-                creationflags=HIDDEN,
             )
+            worker.whisper = proc
             try:
-                if await asyncio.wait_for(proc.wait(), 180):
+                if await ticket.run(asyncio.wait_for(proc.wait(), 180)):
                     raise HTTPException(503, "Transcription failed")
                 return Path(str(audio) + ".txt").read_text("utf8").strip()
             finally:
+                worker.whisper = None
                 if proc.returncode is None:
                     with suppress(ProcessLookupError):
                         proc.kill()
@@ -77,8 +78,16 @@ async def synth(worker, body):
     payload = {**body.model_dump(), "model": "zonos3"}
     if not body.voice:
         payload.pop("voice")
-    async for chunk in worker.voice.stream(worker.client, payload):
-        yield chunk
+    async with worker.session("@voice", "realtime") as (ticket, _):
+        stream = worker.voice.stream(worker.client, payload)
+        try:
+            while True:
+                chunk = await ticket.run(anext(stream, None))
+                if chunk is None:
+                    break
+                yield chunk
+        finally:
+            await stream.aclose()
 
 
 def attach(api, worker, origins):
@@ -88,7 +97,7 @@ def attach(api, worker, origins):
 
     @api.post("/v1/audio/speech")
     async def speech(body: Speech):
-        if worker.queue.paused:
+        if worker.paused:
             raise HTTPException(503, "Paused")
         stream = synth(worker, body)
         try:
@@ -119,13 +128,15 @@ def attach(api, worker, origins):
             try:
                 text = await transcribe(worker, data)
                 await ws.send_json({"type": "transcript", "text": text})
-                async with worker.session("fast", "interactive"):
-                    res = await worker.request(
-                        {"messages": [{"role": "user", "content": text}], "max_tokens": 150},
-                        "/v1/chat/completions",
+                async with worker.session("fast", "realtime") as (ticket, instance):
+                    res = await ticket.run(
+                        instance.request(
+                            {"messages": [{"role": "user", "content": text}], "max_tokens": 150},
+                            "/v1/chat/completions",
+                        )
                     )
                     try:
-                        await res.aread()
+                        await ticket.run(res.aread())
                         reply = res.json()["choices"][0]["message"]["content"]
                     finally:
                         await res.aclose()

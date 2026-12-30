@@ -8,7 +8,7 @@ from typing import Literal
 
 import psutil
 import tomli_w
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 ROOT = Path(os.getenv("INFERENCE_HOME", Path.home() / ".local-inference")).resolve()
 GIB = 1024**3
@@ -18,16 +18,50 @@ URL = f"http://{HOST}:{PORT}"
 HIDDEN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 
+Profile = Literal["balanced", "eco", "performance", "gaming", "low"]
+# CPU %, threads, free VRAM, available RAM, slots, residents, idle seconds
+PROFILES = {
+    "balanced": (25, 8, 2.5, 20, 2, 2, 180),
+    "eco": (12.5, 4, 4, 24, 1, 1, 30),
+    "performance": (50, 16, 1.5, 12, 4, 2, 0),
+    "gaming": (6.25, 2, 0, 28, 0, 0, 0),
+}
+PROFILES["low"] = PROFILES["eco"]
+BUDGET_FIELDS = (
+    "cpu_percent",
+    "threads",
+    "reserve_vram",
+    "reserve_ram",
+    "gpu_slots",
+    "resident_models",
+    "idle_seconds",
+)
+
+
+def preset(profile):
+    defaults = dict(zip(BUDGET_FIELDS, PROFILES[profile], strict=True))
+    defaults["threads"] = min(defaults["threads"], psutil.cpu_count(logical=False) or 4)
+    defaults["reserve_ram"] = min(
+        defaults["reserve_ram"], round(psutil.virtual_memory().total / GIB * 0.4, 1)
+    )
+    return defaults
+
+
 class Settings(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    profile: Literal["balanced", "performance", "low"] = "balanced"
+    profile: Profile = "balanced"
+    gpu_slots: int = Field(2, ge=0, le=8)
+    resident_models: int = Field(2, ge=0, le=4)
+    cpu_percent: float = Field(25, ge=1, le=100)
+    background_delay_ms: int = Field(0, ge=0, le=60000)
+    competing_gpu_percent: int = Field(40, ge=5, le=100)
     context: int = Field(8192, ge=512, le=131072)
-    threads: int = Field(min(12, psutil.cpu_count(logical=False) or 4), ge=1, le=256)
+    threads: int = Field(min(8, psutil.cpu_count(logical=False) or 4), ge=1, le=256)
     gpu_layers: int = Field(-1, ge=-1, le=999)
-    reserve_vram: float = Field(1.5, ge=0, le=512)
-    reserve_ram: float = Field(12, ge=0, le=4096)
+    reserve_vram: float = Field(2.5, ge=0, le=512)
+    reserve_ram: float = Field(20, ge=0, le=4096)
     reserve_disk: float = Field(10, ge=1, le=4096)
-    idle_seconds: int = Field(300, ge=0, le=86400)
+    idle_seconds: int = Field(180, ge=0, le=86400)
     aliases: dict[str, str] = {
         "writer": "gemma",
         "fast": "qwen",
@@ -35,16 +69,44 @@ class Settings(BaseModel):
         "reasoning": "inkling",
     }
 
-    # Arbitrary executables can only be selected through the local environment.
+    @model_validator(mode="before")
+    @classmethod
+    def apply_profile(cls, values):
+        profile = values.get("profile", "balanced")
+        if not isinstance(profile, str) or profile not in PROFILES:
+            return values
+        return {**preset(profile), **values}
+
     @property
     def idle(self):
-        return {"performance": 0, "low": 30}.get(self.profile, self.idle_seconds)
+        return self.idle_seconds
+
+    @property
+    def cpu_only(self):
+        return (
+            self.profile == "gaming"
+            or self.gpu_layers == 0
+            or not self.gpu_slots
+            or not self.resident_models
+        )
 
     @classmethod
     def read(cls):
         ROOT.mkdir(parents=True, exist_ok=True)
         f = ROOT / "config.toml"
-        return cls(**tomllib.loads(f.read_text("utf8"))) if f.exists() else cls()
+        if not f.exists():
+            return cls()
+        data = tomllib.loads(f.read_text("utf8"))
+        if "cpu_percent" not in data:
+            for field, old in {
+                "threads": 12,
+                "idle_seconds": 300,
+                "reserve_vram": 1.5,
+                "reserve_ram": 12,
+            }.items():
+                if data.get(field) == old:
+                    data.pop(field)
+        return cls(**data)
 
     def save(self):
         tmp = ROOT / "config.tmp"
@@ -100,13 +162,11 @@ def placement(size, hw, cfg):
     # Conservative initial weight budget. llama.cpp fits layers to actual KV and graph costs.
     spare = max(0, hw["available"] - cfg.reserve_ram)
     overhead = 0.75 + cfg.context / 8192 * 0.75
-    if hw["backend"] == "metal" and cfg.gpu_layers != 0:
+    if hw["backend"] == "metal" and not cfg.cpu_only:
         return "Metal" if size + overhead <= spare else "Low RAM"
     budget = 0
-    if hw["gpu"] and cfg.gpu_layers != 0:
-        budget = max(
-            0, hw["gpu"]["free"] - cfg.reserve_vram - (1 if cfg.profile == "low" else 0) - overhead
-        )
+    if hw["gpu"] and not cfg.cpu_only:
+        budget = max(0, hw["gpu"]["free"] - cfg.reserve_vram - overhead)
     if size <= budget:
         return "GPU"
     if size - budget + overhead > spare:

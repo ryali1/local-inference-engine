@@ -15,9 +15,9 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from .catalog import Registry
-from .config import PORT, Settings, hardware
+from .config import PORT, Profile, Settings, preset
+from .pool import Pool, deferred
 from .runtime import binary
-from .worker import Worker
 
 ORIGINS = {f"http://{h}:{PORT}" for h in ("localhost", "127.0.0.1")}
 
@@ -47,7 +47,18 @@ class Message(BaseModel):
         return self
 
 
-class Chat(BaseModel):
+class Options(BaseModel):
+    priority: Literal["realtime", "interactive", "normal", "background", "maintenance"] = "normal"
+    client_id: str = Field("local", pattern=r"^[a-zA-Z0-9_.-]{1,64}$")
+    queue_timeout: float = Field(180, gt=0, le=600)
+    retryable: bool = False
+
+
+class ProfileAction(BaseModel):
+    profile: Profile
+
+
+class Chat(Options):
     model_config = ConfigDict(extra="forbid")
     model: str
     messages: list[Message] = Field(min_length=1)
@@ -58,10 +69,9 @@ class Chat(BaseModel):
     seed: int | None = None
     stop: str | list[str] | None = None
     response_format: dict | None = None
-    priority: Literal["normal", "interactive", "background"] = "normal"
 
 
-class Embedding(BaseModel):
+class Embedding(Options):
     model: str
     input: str | list[str]
     encoding_format: Literal["float", "base64"] = "float"
@@ -107,27 +117,22 @@ def schema_for(fmt):
 
 def create_app(server=None):
     registry = Registry()
-    worker = Worker(Settings.read(), registry)
+    worker = Pool(Settings.read(), registry)
     downloads = {}
     tasks = set()
     installing = asyncio.Lock()
-    hw = {}
-
-    async def refresh():
-        nonlocal hw
-        while True:
-            hw = await asyncio.to_thread(hardware)
-            await asyncio.sleep(3)
 
     @asynccontextmanager
     async def lifespan(app):
-        jobs = [asyncio.create_task(worker.reaper()), asyncio.create_task(refresh())]
+        await worker.sample()
+        jobs = [asyncio.create_task(worker.reaper())]
         yield
         for job in jobs:
             job.cancel()
         await asyncio.gather(*jobs, return_exceptions=True)
-        await worker.stop()
-        await worker.voice.stop()
+        await worker.drain()
+        worker.budget.close()
+        worker.counters.close()
         await worker.client.aclose()
         await asyncio.gather(*tasks, return_exceptions=True)
 
@@ -159,21 +164,27 @@ def create_app(server=None):
 
     @api.get("/health")
     async def health():
-        return {"status": "paused" if worker.queue.paused else "ok"}
+        return {"status": "paused" if worker.paused else "ok"}
 
     @api.get("/admin/status")
     async def status():
-        current = hw or await asyncio.to_thread(hardware)
+        current = worker.hw
+        ready = [w for w in worker.workers.values() if w.loaded and w.alive()]
+        last = max(ready, key=lambda w: w.last, default=None)
         return {
             "hardware": current,
             "models": registry.list(current, worker.cfg),
             "settings": worker.cfg.model_dump(),
-            "active": worker.loaded if worker.alive() else None,
-            "loading": worker.loading,
-            "stats": worker.stats,
-            "queued": len(worker.queue.waiting),
-            "busy": worker.queue.busy,
-            "paused": worker.queue.paused,
+            "active": last.key if last else None,
+            "loading": next((w.key for w in worker.workers.values() if w.loading), None),
+            "stats": last.stats if last else {},
+            "queued": len(worker.waiting),
+            "busy": bool(worker.running),
+            "paused": worker.paused,
+            "background_paused": worker.blocked,
+            "gpu_released": worker.released,
+            "reasons": sorted(worker.pressure.reasons),
+            "workers": worker.describe(),
             "downloads": downloads,
         }
 
@@ -204,57 +215,103 @@ def create_app(server=None):
 
     @api.post("/admin/settings")
     async def settings(body: Settings):
-        if worker.queue.busy or tasks:
+        if worker.running or tasks:
             raise HTTPException(409, "Wait for active work to finish")
         if any(a in registry.all() or k not in registry.all() for a, k in body.aliases.items()):
             raise ValueError("Aliases must refer directly to model IDs and cannot shadow them")
-        async with worker.queue.slot():
-            await worker.stop()
-            body.save()
-            worker.cfg = body
+        await worker.configure(body)
         return body
 
+    @api.get("/admin/resources")
+    async def resources():
+        return worker.resources()
+
+    @api.get("/admin/workers")
+    async def workers():
+        return worker.describe()
+
+    @api.get("/admin/queue")
+    async def queue():
+        return [t.describe() for t in worker.running + worker.waiting]
+
+    @api.post("/admin/requests/{id}/cancel")
+    async def cancel(id: str):
+        for t in worker.running + worker.waiting:
+            if t.id == id:
+                t.cancel("Cancelled by user")
+                return {"cancelled": id}
+        raise HTTPException(404, "Request finished or unknown")
+
+    @api.post("/admin/profile")
+    async def profile(body: ProfileAction):
+        cfg = Settings(**{**worker.cfg.model_dump(), "profile": body.profile, **preset(body.profile)})
+        await worker.configure(cfg, force=body.profile == "gaming")
+        return cfg
+
     @api.post("/admin/pause")
-    async def pause():
-        async with worker.queue.changed:
-            worker.queue.paused = True
-            worker.queue.changed.notify_all()
-            if not worker.queue.busy:
-                await worker.stop()
-        return {"paused": True}
+    async def pause(background: bool = False):
+        if background:
+            worker.background = True
+            worker.interrupt("Background work paused", lambda t: t.background)
+        else:
+            worker.paused = True
+            worker.interrupt("Inference paused", lambda t: t.background or not t.started)
+            await worker.drain()
+        return {"paused": worker.paused, "background_paused": worker.blocked}
+
+    @api.post("/admin/release")
+    async def release():
+        worker.released = True
+        worker.interrupt("GPU released", lambda t: t.gpu)
+        await worker.wait_for_stop(gpu_only=True)
+        await worker.drain(gpu_only=True)
+        return {"gpu_released": True}
 
     @api.post("/admin/resume")
     async def resume():
-        worker.queue.paused = False
-        return {"paused": False}
+        worker.paused = worker.released = worker.background = False
+        return {"paused": False, "background_paused": worker.blocked}
 
     @api.post("/admin/stop")
     async def stop():
         if tasks:
             raise HTTPException(409, "Wait for downloads to finish")
+        worker.paused = True
+        worker.interrupt("Server stopping", lambda t: True)
         if server:
             server.should_exit = True
         return {"stopping": True}
 
     @api.post("/admin/models/load")
     async def load(body: ModelAction):
-        async with worker.session(body.model):
-            return {"model": worker.loaded, **worker.stats}
+        async with worker.session(body.model) as (_, w):
+            return {"model": w.key, "slots": w.slots, **w.stats}
 
     @api.post("/admin/models/unload")
     async def unload():
-        async with worker.queue.slot():
-            await worker.stop()
+        if worker.changing or worker.running or worker.waiting:
+            raise HTTPException(409, "Wait for active work to finish")
+        worker.changing = True
+        try:
+            await worker.drain()
+            await worker.sample()
+        finally:
+            worker.changing = False
         return {"active": None}
 
     @api.post("/admin/models/remove")
     async def remove(body: ModelAction):
         if body.model not in registry.all() or tasks:
             raise HTTPException(409, "Unknown model or installation in progress")
-        async with worker.queue.slot():
-            if worker.loaded == body.model:
-                await worker.stop()
+        if worker.changing or any(t.key == body.model for t in worker.running + worker.waiting):
+            raise HTTPException(409, "Model in use")
+        worker.changing = True
+        try:
+            if w := worker.workers.get(body.model):
+                await worker.retire(w)
             registry.remove(body.model)
+        finally:
+            worker.changing = False
         return {"removed": body.model}
 
     async def install(key):
@@ -267,7 +324,7 @@ def create_app(server=None):
                 if key != "neutrino":
                     await asyncio.to_thread(
                         binary,
-                        hw or await asyncio.to_thread(hardware),
+                        worker.hw,
                         worker.cfg,
                         key == "whisper",
                         True,
@@ -312,7 +369,7 @@ def create_app(server=None):
         schema = schema_for(params.response_format) if chat else None
         if schema is not None and params.stream:
             raise ValueError("Use stream=false for validated JSON")
-        data = params.model_dump(exclude_none=True, exclude={"priority"})
+        data = params.model_dump(exclude_none=True, exclude=set(Options.model_fields))
         if schema is not None and key == "neutrino":
             data["messages"].insert(
                 0,
@@ -322,13 +379,18 @@ def create_app(server=None):
                 },
             )
             data["response_format"] = {"type": "json_object"}
-        lease = worker.session(key, getattr(params, "priority", "normal"))
+        if chat and params.max_tokens >= worker.cfg.context:
+            raise HTTPException(422, "Output must leave room for the prompt in the configured context")
+        options = params.model_dump(include=set(Options.model_fields))
+        if chat and params.stream:
+            options["retryable"] = False
+        lease = worker.session(key, **options)
 
         async def connected(awaitable):
             job = asyncio.create_task(awaitable)
             try:
                 while not job.done():
-                    if await req.is_disconnected():
+                    if await req.is_disconnected() and not job.done():
                         raise HTTPException(499, "Client disconnected")
                     await asyncio.wait([job], timeout=0.3)
                 return job.result()
@@ -337,7 +399,11 @@ def create_app(server=None):
                     job.cancel()
                     await asyncio.gather(job, return_exceptions=True)
 
-        await connected(lease.__aenter__())
+        ticket, instance = await connected(lease.__aenter__())
+        headers = {
+            "X-Request-ID": ticket.id,
+            "X-Queue-Ms": str(int(1000 * (ticket.started - ticket.created))),
+        }
         response = None
         streaming = False
 
@@ -353,19 +419,25 @@ def create_app(server=None):
             if await req.is_disconnected():
                 raise HTTPException(499, "Client disconnected")
             started = time.monotonic()
-            response = await connected(worker.request(data, req.url.path))
+            response = await connected(ticket.run(instance.request(data, req.url.path)))
             if chat and params.stream:
 
                 async def events():
                     try:
-                        async for chunk in response.aiter_bytes():
+                        chunks = response.aiter_bytes()
+                        while True:
+                            chunk = await ticket.run(anext(chunks, None))
+                            if chunk is None:
+                                break
                             yield chunk
+                    except (HTTPException, httpx.HTTPError):
+                        yield b'data: {"error":{"message":"Inference interrupted"}}\n\n'
                     finally:
                         await close()
 
                 streaming = True
-                return StreamingResponse(events(), media_type="text/event-stream")
-            await response.aread()
+                return StreamingResponse(events(), media_type="text/event-stream", headers=headers)
+            await connected(ticket.run(response.aread()))
             try:
                 result = response.json()
                 if schema is not None:
@@ -377,7 +449,7 @@ def create_app(server=None):
                     )
             except (ValueError, KeyError, IndexError, TypeError, jsonschema.ValidationError):
                 raise HTTPException(502, "Invalid or truncated structured answer")
-            worker.stats.update(
+            instance.stats.update(
                 seconds=round(time.monotonic() - started, 3),
                 tokens_per_second=result.get("timings", {}).get("predicted_per_second"),
             )
@@ -387,7 +459,9 @@ def create_app(server=None):
                 revision=spec[2],
                 model_family="inkling" if key in {"neutrino", "inkling"} else key,
             )
-            return result
+            return JSONResponse(result, headers=headers)
+        except httpx.HTTPError:
+            raise deferred("Worker connection lost")
         finally:
             if not streaming:
                 await close()
